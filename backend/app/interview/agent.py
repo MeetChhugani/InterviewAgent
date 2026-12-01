@@ -4,9 +4,20 @@ import os
 import json
 import httpx
 import re
+import uuid
+import aiohttp
 
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, llm, AgentStateChangedEvent
+from livekit.agents import (
+    APIConnectOptions,
+    Agent,
+    AgentServer,
+    AgentSession,
+    AgentStateChangedEvent,
+    JobContext,
+    llm,
+    tts,
+)
 from livekit.plugins import silero, groq
 try:
     from livekit.plugins import gnani
@@ -20,6 +31,12 @@ try:
 except ImportError as exc:
     elevenlabs = None
     _elevenlabs_import_error = str(exc)
+try:
+    from livekit.plugins import cartesia
+    _cartesia_import_error = None
+except ImportError as exc:
+    cartesia = None
+    _cartesia_import_error = str(exc)
 from livekit.agents import inference
 
 from dotenv import load_dotenv
@@ -160,12 +177,6 @@ async def complete_session(session_id: str, report: dict):
     # Locally the API and worker share localhost. In Railway they are separate
     # services, so INTERVIEW_API_URL must point to the deployed FastAPI API.
     api_base_url = os.getenv("INTERVIEW_API_URL", "http://localhost:8000").rstrip("/")
-    if api_base_url in {"http://localhost:8000", "http://127.0.0.1:8000"}:
-        raise RuntimeError(
-            "INTERVIEW_API_URL is not configured for the deployed worker. "
-            "Set it to the public URL of the FastAPI API service."
-        )
-
     endpoint = f"{api_base_url}/api/interview/session/{session_id}/complete"
     logger.info("[REPORT] Saving report to API at %s", api_base_url)
     last_error = None
@@ -282,6 +293,7 @@ async def entrypoint(ctx: JobContext):
     # installed before Question 1 is published.  This avoids losing the first
     # question when the candidate joins while the worker is starting.
     candidate_ready_for_question = False
+    candidate_ready_event = asyncio.Event()
 
     # ── Interview config ──────────────────────────────────────────────────────
     role        = setup.get("role",       "Unknown Role")
@@ -548,7 +560,38 @@ async def entrypoint(ctx: JobContext):
         logger.warning("[VOICE] Gnani STT is not configured; using Groq STT")
         session_stt = groq.STT()
 
-    if tts_provider == "elevenlabs" and elevenlabs_api_key and elevenlabs is not None:
+    if tts_provider == "cartesia":
+        cartesia_api_key = os.getenv("CARTESIA_API_KEY", "").strip()
+        cartesia_voice_id = os.getenv("CARTESIA_VOICE_ID", "").strip()
+        if cartesia is not None and cartesia_api_key and cartesia_voice_id:
+            cartesia_model = os.getenv("CARTESIA_TTS_MODEL", "sonic-3").strip() or "sonic-3"
+            cartesia_language = os.getenv("CARTESIA_TTS_LANGUAGE", "en").strip() or "en"
+            session_tts = cartesia.TTS(
+                api_key=cartesia_api_key,
+                model=cartesia_model,
+                voice=cartesia_voice_id,
+                language=cartesia_language,
+                sample_rate=24000,
+            )
+            logger.info(
+                "[VOICE] Using Cartesia TTS (model=%s, cloned voice configured)",
+                cartesia_model,
+            )
+        else:
+            missing = []
+            if cartesia is None:
+                missing.append(f"Cartesia plugin unavailable: {_cartesia_import_error or 'unknown import error'}")
+            if not cartesia_api_key:
+                missing.append("CARTESIA_API_KEY is missing")
+            if not cartesia_voice_id:
+                missing.append("CARTESIA_VOICE_ID is missing")
+            logger.error("[VOICE] Cartesia was selected but is not configured (%s). Using LiveKit Inference TTS.", "; ".join(missing))
+            session_tts = inference.TTS(
+                model="deepgram/aura-2",
+                voice=os.getenv("LIVEKIT_TTS_VOICE", "thalia"),
+                language="en",
+            )
+    elif tts_provider == "elevenlabs" and elevenlabs_api_key and elevenlabs is not None:
         eleven_voice_id = os.getenv("ELEVENLABS_VOICE_ID", "hpp4J3VqNfWAUOO0d1Us")
         eleven_model    = os.getenv("ELEVENLABS_TTS_MODEL", "eleven_turbo_v2_5")
         logger.info(
@@ -572,21 +615,107 @@ async def entrypoint(ctx: JobContext):
             gnani_voice,
             gnani_language,
         )
-        session_tts = gnani.TTS(
-            model="timbre-v2.5",
-            voice=gnani_voice,
-            language=gnani_language,
-            sample_rate=16000,
-            # The provider's REST endpoint is used below through LiveKit's
-            # StreamAdapter. Gnani's realtime WebSocket stream can remain open
-            # without emitting audio on some Windows/network combinations.
-            synthesize_method="rest",
-        )
-        # AgentSession otherwise selects TTS.stream(), which always uses the
-        # Gnani WebSocket endpoint. Mark the provider as non-streaming so
-        # LiveKit sentence-adapts it through the reliable REST synthesizer.
-        session_tts.capabilities.streaming = False
-        logger.info("[VOICE] Gnani TTS transport=REST (streaming WebSocket disabled)")
+        clone_embedding_json = os.getenv("GNANI_TTS_SPEAKER_EMBEDDING", "").strip()
+        if clone_embedding_json:
+            # Gnani cloned speech requires the speaker_embedding object, not
+            # the display name shown in the Voice Cloning dashboard. Wrap
+            # Gnani's REST synth endpoint as a LiveKit TTS so normal playback
+            # and timeout handling continue to work with cloned voices.
+            try:
+                speaker_embedding = json.loads(clone_embedding_json)
+                if not isinstance(speaker_embedding, dict) or not {
+                    "embedding", "shape", "dtype"
+                }.issubset(speaker_embedding):
+                    raise ValueError("expected embedding, shape, and dtype fields")
+            except (json.JSONDecodeError, ValueError) as error:
+                raise RuntimeError(
+                    "GNANI_TTS_SPEAKER_EMBEDDING must be the JSON voice_clone_embedding object returned by Gnani"
+                ) from error
+
+            class GnaniClonedTTS(tts.TTS):
+                def __init__(self, api_key: str, embedding: dict, language: str):
+                    super().__init__(
+                        capabilities=tts.TTSCapabilities(
+                            streaming=False,
+                            supported_languages=[language],
+                        ),
+                        sample_rate=16000,
+                        num_channels=1,
+                    )
+                    self._api_key = api_key
+                    self._embedding = embedding
+
+                def synthesize(
+                    self,
+                    text: str,
+                    *,
+                    conn_options: APIConnectOptions = APIConnectOptions(),
+                ):
+                    return GnaniCloneChunkedStream(
+                        tts=self,
+                        input_text=text,
+                        conn_options=conn_options,
+                    )
+
+            class GnaniCloneChunkedStream(tts.ChunkedStream):
+                async def _run(self, output_emitter):
+                    timeout = aiohttp.ClientTimeout(total=45)
+                    async with aiohttp.ClientSession(timeout=timeout) as client:
+                        async with client.post(
+                            "https://api.vachana.ai/api/v1/tts/inference",
+                            headers={"X-API-Key-ID": self._tts._api_key},
+                            json={
+                                "text": self._input_text,
+                                "model": "vachana-vc-v1",
+                                "speaker_embedding": self._tts._embedding,
+                                "audio_config": {
+                                    "sample_rate": 16000,
+                                    "num_channels": 1,
+                                    "sample_width": 2,
+                                    "encoding": "linear_pcm",
+                                    "container": "raw",
+                                },
+                            },
+                        ) as response:
+                            if response.status >= 400:
+                                body = await response.text()
+                                raise RuntimeError(
+                                    f"Gnani cloned TTS failed ({response.status}): {body[:500]}"
+                                )
+                            audio_data = await response.read()
+
+                    if not audio_data:
+                        raise RuntimeError("Gnani cloned TTS returned empty audio")
+                    output_emitter.initialize(
+                        request_id=uuid.uuid4().hex,
+                        sample_rate=16000,
+                        num_channels=1,
+                        mime_type="audio/pcm",
+                    )
+                    output_emitter.push(audio_data)
+
+            session_tts = GnaniClonedTTS(
+                api_key=os.getenv("GNANI_API_KEY", ""),
+                embedding=speaker_embedding,
+                language=gnani_language,
+            )
+            logger.info("[VOICE] Using Gnani cloned TTS (voice=%s, language=%s)", gnani_voice, gnani_language)
+        else:
+            session_tts = gnani.TTS(
+                model="timbre-v2.5",
+                voice=gnani_voice,
+                language=gnani_language,
+                sample_rate=16000,
+                # The provider's REST endpoint is used below through LiveKit's
+                # StreamAdapter. Gnani's realtime WebSocket stream can remain open
+                # without emitting audio on some Windows/network combinations.
+                synthesize_method="rest",
+            )
+            # AgentSession otherwise selects TTS.stream(), which always uses the
+            # Gnani WebSocket endpoint. Mark the provider as non-streaming so
+            # LiveKit sentence-adapts it through the reliable REST synthesizer.
+            session_tts.capabilities.streaming = False
+            logger.info("[VOICE] Gnani TTS transport=REST (streaming WebSocket disabled)")
     else:
         if tts_provider == "elevenlabs" and elevenlabs is None:
             logger.error(
@@ -737,6 +866,7 @@ async def entrypoint(ctx: JobContext):
                     logger.info("[ROOM] Duplicate candidate_ready ignored")
                     return
                 candidate_ready_for_question = True
+                candidate_ready_event.set()
                 logger.info("[ROOM] BROWSER DATA LISTENER READY — starting Question 1")
                 asyncio.create_task(generate_interview_question("initial"))
 
@@ -786,8 +916,16 @@ async def entrypoint(ctx: JobContext):
 
     # Wait for the browser's explicit data-channel acknowledgement. LiveKit
     # data packets are not replayed to late joiners, so generating Question 1
-    # here can race ahead of the browser's listener.
+    # here can race ahead of the browser's listener. A bounded fallback avoids
+    # leaving the candidate stuck in AI_SPEAKING if that acknowledgement is lost.
     logger.info("[ROOM] WAITING FOR BROWSER DATA LISTENER BEFORE INITIAL QUESTION")
+    try:
+        await asyncio.wait_for(candidate_ready_event.wait(), timeout=8.0)
+    except asyncio.TimeoutError:
+        logger.warning("[ROOM] Browser readiness acknowledgement timed out; starting Question 1")
+    if not candidate_ready_for_question:
+        candidate_ready_for_question = True
+        asyncio.create_task(generate_interview_question("initial"))
 
     # ── Answer Evaluation ──────────────────────────────────────────────────────
     async def evaluate_answer(question: str, answer: str) -> dict:

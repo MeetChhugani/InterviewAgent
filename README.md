@@ -94,6 +94,9 @@ GNANI_API_KEY=your_gnani_api_key
 
 # Supported male Gnani Timbre voice.
 GNANI_TTS_VOICE=Vikrant
+GNANI_TTS_LANGUAGE=en-IN
+# Optional JSON speaker_embedding object from Gnani's voice-clone embedding API.
+GNANI_TTS_SPEAKER_EMBEDDING=
 
 # `bilingual` mixes English and Hindi (Devanagari) questions.
 INTERVIEW_LANGUAGE_MODE=bilingual
@@ -108,7 +111,11 @@ INTERVIEW_LANGUAGE_MODE=bilingual
 | `hindi` | Hindi (Devanagari) questions only. |
 | `hinglish` | Roman Hindi + English questions. |
 
-For Hindi audio, keep `GNANI_TTS_VOICE=Vikrant` and restart the agent after changing `.env`.
+For Hindi audio, choose a supported Gnani voice and restart the agent after changing `.env`.
+
+To use a cloned voice, generate its `speaker_embedding` from the clean voice sample with Gnani's [Voice Clone Embeddings API](https://docs.gnani.ai/api/VC/voice-clone-embeddings), then pass that JSON object as `GNANI_TTS_SPEAKER_EMBEDDING` to the LiveKit agent service. Gnani's [cloned TTS endpoint](https://docs.gnani.ai/api/VC/vc-inference) requires this embedding; the display name in the Voice Cloning dashboard alone is not enough. When the setting is present, the agent sends questions through Gnani's `vachana-vc-v1` synthesis endpoint using the clone. Keep the embedding private, like an API credential.
+
+To use a voice cloned in your Cartesia account, install the backend requirements and set `INTERVIEW_TTS_PROVIDER=cartesia`, `CARTESIA_API_KEY`, and `CARTESIA_VOICE_ID` in the API worker's `.env`. The voice ID is available in Cartesia's voice details. The app uses Cartesia's `sonic-3` model by default; set `CARTESIA_TTS_MODEL` or `CARTESIA_TTS_LANGUAGE` to override it. Keep the API key private.
 
 ## 3. Run the application
 
@@ -204,11 +211,19 @@ Quick Tunnel links are temporary and change when the tunnel closes. This is suit
 
 ## Admin dashboard and scheduled candidate links
 
-The recruiter dashboard is available at `/admin`. Set `ADMIN_ACCESS_KEY` in
-the API service environment before using it. The dashboard lets a recruiter
-schedule an interview, create a unique candidate URL and interview password,
-and view the completed report for every scheduled candidate. Passwords are
-stored as salted hashes, never as plain text.
+The recruiter dashboard is available at `/admin` and does not require an
+account. Anyone who can reach the site can schedule interviews and view
+candidate records and reports. Candidate invitations use unique links without
+an additional password. Instant screenings and their saved reports also appear
+in the dashboard. Admins can expand complete reports and create read-only share
+links for both scheduled interviews and instant screenings.
+
+The API stores local data in `interviewos.db` at the project root by default,
+independent of the directory used to launch the API. Interview history,
+completed reports, and report-share tokens remain in this database across local
+API restarts. Set `DATABASE_PATH` to change the location. For production, use
+Supabase or a persistent SQLite volume; a container's local filesystem may be
+replaced during redeployment.
 
 Candidate URLs open ten minutes before the scheduled time. A candidate can
 reuse their link while the interview is in progress, but cannot start a second
@@ -221,16 +236,14 @@ when Railway replaces the API container.
 ### Supabase database (recommended for production)
 
 Create a Supabase project, then run [schema.sql](backend/supabase/schema.sql)
-in **SQL Editor**. Add `SUPABASE_URL` and `SUPABASE_SECRET_KEY` only to the
+in **SQL Editor**. Re-run it after updates so existing databases receive new
+columns such as instant-report share tokens. Add `SUPABASE_URL` and `SUPABASE_SECRET_KEY` only to the
 Railway **InterviewAgent** API service. Do not put the secret key in Vercel or
 the frontend. The secret key is a server credential that bypasses Row Level
 Security; it must remain on a server you control. Once these values are set,
-the API storage layer can be switched from the local SQLite fallback to
-Supabase.
+the API automatically uses Supabase instead of SQLite.
 
-Set `HR_LOGIN_EMAIL` and `HR_LOGIN_PASSWORD` on the API service as well. HR
-staff sign in at `/hr-login`; the dashboard issues a 12-hour server-side
-session and does not expose `ADMIN_ACCESS_KEY` to the browser.
+Keep the API and database access restricted to the services that need them.
 
 Run these before sharing changes:
 
@@ -269,9 +282,11 @@ Remove-Item -Recurse -Force .\venv
 - Confirm Terminal 2 is running and has connected to LiveKit.
 - Create a new session after restarting either the API or agent.
 
-### Report disappears after backend restart
+### A screening is missing from the dashboard
 
-Current sessions and reports are stored in FastAPI process memory. Restarting the API clears them. This is expected in the current prototype; a database is not included.
+The recruiter dashboard lists scheduled invitations and instant screenings
+separately. Check that the API is using the same project-root `interviewos.db`
+or Supabase configuration that was used to create the screening.
 
 ## Safe GitHub sharing
 

@@ -52,7 +52,10 @@ export default function InterviewSetup() {
     <div className="app-shell">
       <header className="app-header">
         <div className="brand"><span className="brand-mark">✦</span>InterviewOS</div>
-        <div className="status-chip"><span className="status-dot" /> AI screening ready</div>
+        <div className="flex items-center gap-3">
+          <a href="/admin" className="choice">Recruiter portal · invitation links</a>
+          <div className="status-chip"><span className="status-dot" /> AI screening ready</div>
+        </div>
       </header>
       <main className="setup-main">
         <section className="setup-hero">

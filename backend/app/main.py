@@ -7,7 +7,6 @@ import os
 import json
 import secrets
 import sqlite3
-import hashlib
 import httpx
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -20,9 +19,8 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 AGENT_NAME = os.getenv("LIVEKIT_AGENT_NAME", "interviewer").strip() or "interviewer"
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "interviewos.db"))
-ADMIN_ACCESS_KEY = os.getenv("ADMIN_ACCESS_KEY", "").strip()
-HR_LOGIN_EMAIL = os.getenv("HR_LOGIN_EMAIL", "hr@interviewos.com").strip().lower()
-HR_LOGIN_PASSWORD = os.getenv("HR_LOGIN_PASSWORD", "").strip()
+if not DATABASE_PATH.is_absolute():
+    DATABASE_PATH = Path(__file__).resolve().parents[2] / DATABASE_PATH
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "").strip()
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_SECRET_KEY)
@@ -44,7 +42,10 @@ if demo_origin and demo_origin.rstrip("/") not in allowed_origins:
 
 # Vercel assigns a distinct URL to every preview deployment. Restrict the
 # wildcard to this project rather than allowing arbitrary Vercel sites.
-allowed_origin_patterns = [r"https://interview-agent-[a-z0-9-]+\.vercel\.app"]
+allowed_origin_patterns = [
+    r"https://interview-agent-[a-z0-9-]+\.vercel\.app",
+    r"http://(?:localhost|127\.0\.0\.1)(?::\d+)?",
+]
 if demo_tunnel_origins:
     allowed_origin_patterns.append(r"https://[a-z0-9-]+\.trycloudflare\.com")
 allowed_origin_regex = "(?:" + "|".join(allowed_origin_patterns) + ")"
@@ -72,18 +73,8 @@ class InterviewSetup(BaseModel):
 class ScheduledInterviewRequest(BaseModel):
     candidate_name: str = Field(min_length=1, max_length=120)
     candidate_email: str = Field(min_length=3, max_length=254)
-    interview_password: str = Field(min_length=8, max_length=128)
     scheduled_at: datetime
     setup: InterviewSetup
-
-
-class InviteJoinRequest(BaseModel):
-    password: str = Field(min_length=1, max_length=128)
-
-
-class AdminLoginRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=1, max_length=128)
 
 
 def now_utc() -> datetime:
@@ -135,6 +126,7 @@ def initialise_database():
                 setup_json TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'created',
                 report_json TEXT,
+                report_share_token TEXT,
                 created_at TEXT NOT NULL,
                 completed_at TEXT
             );
@@ -145,20 +137,20 @@ def initialise_database():
                 created_at TEXT NOT NULL
             );
         """)
-        # Existing installations already have the table. Add the lock column
-        # once, without invalidating their old interview records.
+        # Migrate existing databases in place so prior interview history stays intact.
         columns = {row["name"] for row in db.execute("PRAGMA table_info(scheduled_interviews)")}
-        if "password_hash" not in columns:
-            db.execute("ALTER TABLE scheduled_interviews ADD COLUMN password_hash TEXT")
         if "report_share_token" not in columns:
             db.execute("ALTER TABLE scheduled_interviews ADD COLUMN report_share_token TEXT")
+        session_columns = {row["name"] for row in db.execute("PRAGMA table_info(interview_sessions)")}
+        if "report_share_token" not in session_columns:
+            db.execute("ALTER TABLE interview_sessions ADD COLUMN report_share_token TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_session_report_share_token ON interview_sessions(report_share_token)")
 
 
 @app.on_event("startup")
 def startup():
     initialise_database()
-    if not ADMIN_ACCESS_KEY:
-        logging.getLogger("api").warning("ADMIN_ACCESS_KEY is not configured. Admin API routes are disabled.")
+    logging.getLogger("api").info("Interview database path: %s", DATABASE_PATH.resolve())
     if not USE_SUPABASE:
         logging.getLogger("api").warning("Supabase is not configured; using local SQLite fallback. Data will not survive a Railway container replacement.")
 
@@ -190,63 +182,14 @@ def database_row_to_session(row: dict) -> dict:
         "setup": row["setup_json"] if isinstance(row["setup_json"], dict) else json.loads(row["setup_json"]),
         "status": row["status"],
         "report": row.get("report_json") if isinstance(row.get("report_json"), dict) else (json.loads(row["report_json"]) if row.get("report_json") else None),
+        "report_share_token": row.get("report_share_token"),
     }
 
 
 def require_admin(x_admin_key: str | None, x_admin_session: str | None):
-    # The server-only key remains available for emergency/API administration.
-    if ADMIN_ACCESS_KEY and x_admin_key and secrets.compare_digest(x_admin_key, ADMIN_ACCESS_KEY):
-        return
-    if x_admin_session:
-        if USE_SUPABASE:
-            row = sb_one("admin_sessions", token=x_admin_session)
-            if row and datetime.fromisoformat(row["expires_at"]) > now_utc():
-                return
-            if row:
-                sb_request("DELETE", "admin_sessions", params={"token": f"eq.{x_admin_session}"})
-        else:
-            with db_connection() as db:
-                row = db.execute("SELECT expires_at FROM admin_sessions WHERE token = ?", (x_admin_session,)).fetchone()
-                if row and datetime.fromisoformat(row["expires_at"]) > now_utc():
-                    return
-                db.execute("DELETE FROM admin_sessions WHERE token = ?", (x_admin_session,))
-    if not ADMIN_ACCESS_KEY:
-        raise HTTPException(status_code=503, detail="Admin access is not configured")
-    raise HTTPException(status_code=401, detail="Please sign in as HR to continue")
-
-
-@app.post("/api/admin/login")
-async def admin_login(request: AdminLoginRequest):
-    if not HR_LOGIN_PASSWORD:
-        raise HTTPException(status_code=503, detail="HR login is not configured")
-    valid_email = secrets.compare_digest(request.email.strip().lower(), HR_LOGIN_EMAIL)
-    valid_password = secrets.compare_digest(request.password, HR_LOGIN_PASSWORD)
-    if not (valid_email and valid_password):
-        raise HTTPException(status_code=401, detail="Incorrect HR email or password")
-    token = secrets.token_urlsafe(32)
-    expires_at = now_utc() + timedelta(hours=12)
-    if USE_SUPABASE:
-        sb_request("DELETE", "admin_sessions", params={"expires_at": f"lte.{iso()}"})
-        sb_request("POST", "admin_sessions", payload={"token": token, "expires_at": iso(expires_at), "created_at": iso()})
-    else:
-        with db_connection() as db:
-            db.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (iso(),))
-            db.execute("INSERT INTO admin_sessions (token, expires_at, created_at) VALUES (?, ?, ?)", (token, iso(expires_at), iso()))
-    return {"session_token": token, "expires_at": iso(expires_at)}
-
-
-def password_digest(password: str, salt: str | None = None) -> str:
-    """Store a salted PBKDF2 digest, never the candidate's raw password."""
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000).hex()
-    return f"{salt}${digest}"
-
-
-def verify_password(password: str, stored_digest: str | None) -> bool:
-    if not stored_digest or "$" not in stored_digest:
-        return False
-    salt, _ = stored_digest.split("$", 1)
-    return secrets.compare_digest(password_digest(password, salt), stored_digest)
+    # The recruiter dashboard is intentionally public for shared deployments.
+    # Invitation and report URLs remain unguessable, capability-style tokens.
+    return
 
 
 def row_to_session(row: sqlite3.Row) -> dict:
@@ -254,6 +197,7 @@ def row_to_session(row: sqlite3.Row) -> dict:
         "id": row["id"], "candidate_name": row["candidate_name"] or "Candidate",
         "setup": json.loads(row["setup_json"]), "status": row["status"],
         "report": json.loads(row["report_json"]) if row["report_json"] else None,
+        "report_share_token": row["report_share_token"] if "report_share_token" in row.keys() else None,
     }
 
 
@@ -289,7 +233,7 @@ sessions = {}
 async def create_session(setup: InterviewSetup, x_admin_key: str | None = Header(default=None)):
     # Direct session creation is reserved for HR/admins. Candidates must use
     # their locked invitation endpoint, which also validates schedule/password.
-    require_admin(x_admin_key)
+    require_admin(x_admin_key, None)
     session = create_session_record(setup.model_dump())
     try:
         await dispatch_interviewer(session["id"], session["setup"])
@@ -345,7 +289,10 @@ async def complete_session(session_id: str, report: dict):
         if not row:
             raise HTTPException(status_code=404, detail="Session not found")
         completed_at = iso()
-        sb_request("PATCH", "interview_sessions", params={"id": f"eq.{session_id}"}, payload={"status": "completed", "report_json": report, "completed_at": completed_at})
+        session_share_token = row.get("report_share_token")
+        if not row.get("interview_id"):
+            session_share_token = session_share_token or secrets.token_urlsafe(24)
+        sb_request("PATCH", "interview_sessions", params={"id": f"eq.{session_id}"}, payload={"status": "completed", "report_json": report, "report_share_token": session_share_token, "completed_at": completed_at})
         if row.get("interview_id"):
             sb_request("PATCH", "scheduled_interviews", params={"id": f"eq.{row['interview_id']}"}, payload={"status": "completed", "report_json": report, "report_share_token": secrets.token_urlsafe(24), "completed_at": completed_at})
         return database_row_to_session(sb_one("interview_sessions", id=session_id))
@@ -354,7 +301,11 @@ async def complete_session(session_id: str, report: dict):
         if not row:
             raise HTTPException(status_code=404, detail="Session not found")
         completed_at = iso()
-        db.execute("UPDATE interview_sessions SET status = 'completed', report_json = ?, completed_at = ? WHERE id = ?", (json.dumps(report), completed_at, session_id))
+        session_share_token = secrets.token_urlsafe(24) if not row["interview_id"] else None
+        db.execute(
+            "UPDATE interview_sessions SET status = 'completed', report_json = ?, report_share_token = COALESCE(report_share_token, ?), completed_at = ? WHERE id = ?",
+            (json.dumps(report), session_share_token, completed_at, session_id),
+        )
         if row["interview_id"]:
             share_token = secrets.token_urlsafe(24)
             db.execute(
@@ -372,12 +323,12 @@ async def schedule_interview(request: ScheduledInterviewRequest, x_admin_key: st
         raise HTTPException(status_code=422, detail="scheduled_at must include a timezone")
     interview_id, token = str(uuid.uuid4()), secrets.token_urlsafe(24)
     if USE_SUPABASE:
-        sb_request("POST", "scheduled_interviews", payload={"id": interview_id, "invite_token": token, "candidate_name": request.candidate_name.strip(), "candidate_email": request.candidate_email.strip().lower(), "password_hash": password_digest(request.interview_password), "scheduled_at": iso(request.scheduled_at), "setup_json": request.setup.model_dump(), "created_at": iso()})
+        sb_request("POST", "scheduled_interviews", payload={"id": interview_id, "invite_token": token, "candidate_name": request.candidate_name.strip(), "candidate_email": request.candidate_email.strip().lower(), "password_hash": None, "scheduled_at": iso(request.scheduled_at), "setup_json": request.setup.model_dump(), "created_at": iso()})
         return {"id": interview_id, "invite_token": token, "scheduled_at": iso(request.scheduled_at), "status": "scheduled"}
     with db_connection() as db:
         db.execute(
-            "INSERT INTO scheduled_interviews (id, invite_token, candidate_name, candidate_email, password_hash, scheduled_at, setup_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (interview_id, token, request.candidate_name.strip(), request.candidate_email.strip().lower(), password_digest(request.interview_password), iso(request.scheduled_at), json.dumps(request.setup.model_dump()), iso()),
+            "INSERT INTO scheduled_interviews (id, invite_token, candidate_name, candidate_email, password_hash, scheduled_at, setup_json, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+            (interview_id, token, request.candidate_name.strip(), request.candidate_email.strip().lower(), iso(request.scheduled_at), json.dumps(request.setup.model_dump()), iso()),
         )
     return {"id": interview_id, "invite_token": token, "scheduled_at": iso(request.scheduled_at), "status": "scheduled"}
 
@@ -393,6 +344,32 @@ async def list_scheduled_interviews(x_admin_key: str | None = Header(default=Non
     return [{
         "id": row["id"], "candidate_name": row["candidate_name"], "candidate_email": row["candidate_email"], "scheduled_at": row["scheduled_at"], "status": row["status"], "session_id": row["session_id"],
         "report": json.loads(row["report_json"]) if row["report_json"] else None, "report_share_token": row["report_share_token"], "setup": json.loads(row["setup_json"]),
+    } for row in rows]
+
+
+@app.get("/api/admin/sessions")
+async def list_interview_sessions():
+    """List persisted instant screening sessions and their saved reports."""
+    if USE_SUPABASE:
+        rows = sb_request(
+            "GET", "interview_sessions",
+            params={"select": "id,candidate_name,setup_json,status,report_json,report_share_token,created_at,completed_at", "interview_id": "is.null", "order": "created_at.desc"},
+        )
+        return [{
+            "id": row["id"], "candidate_name": row.get("candidate_name") or "Candidate",
+            "setup": row["setup_json"] if isinstance(row["setup_json"], dict) else json.loads(row["setup_json"]),
+            "status": row["status"], "report": row.get("report_json"),
+            "report_share_token": row.get("report_share_token"),
+            "created_at": row["created_at"], "completed_at": row.get("completed_at"),
+        } for row in rows]
+    with db_connection() as db:
+        rows = db.execute("SELECT * FROM interview_sessions WHERE interview_id IS NULL ORDER BY created_at DESC").fetchall()
+    return [{
+        "id": row["id"], "candidate_name": row["candidate_name"] or "Candidate",
+        "setup": json.loads(row["setup_json"]), "status": row["status"],
+        "report": json.loads(row["report_json"]) if row["report_json"] else None,
+        "report_share_token": row["report_share_token"],
+        "created_at": row["created_at"], "completed_at": row["completed_at"],
     } for row in rows]
 
 
@@ -413,15 +390,13 @@ async def get_invitation(invite_token: str):
 
 
 @app.post("/api/invitations/{invite_token}/join")
-async def join_invitation(invite_token: str, request: InviteJoinRequest):
+async def join_invitation(invite_token: str):
     if USE_SUPABASE:
         row = sb_one("scheduled_interviews", invite_token=invite_token)
         if not row:
             raise HTTPException(status_code=404, detail="Interview invitation not found")
         if row["status"] == "completed":
             raise HTTPException(status_code=409, detail="This interview has already been completed")
-        if not verify_password(request.password, row.get("password_hash")):
-            raise HTTPException(status_code=401, detail="Incorrect interview password")
         if now_utc() < datetime.fromisoformat(row["scheduled_at"]) - timedelta(minutes=10):
             raise HTTPException(status_code=403, detail="This interview opens 10 minutes before its scheduled time")
         if row.get("session_id"):
@@ -440,8 +415,6 @@ async def join_invitation(invite_token: str, request: InviteJoinRequest):
         raise HTTPException(status_code=404, detail="Interview invitation not found")
     if row["status"] == "completed":
         raise HTTPException(status_code=409, detail="This interview has already been completed")
-    if not verify_password(request.password, row["password_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect interview password")
     scheduled_at = datetime.fromisoformat(row["scheduled_at"])
     if now_utc() < scheduled_at - timedelta(minutes=10):
         raise HTTPException(status_code=403, detail="This interview opens 10 minutes before its scheduled time")
@@ -485,22 +458,63 @@ async def create_report_share_link(interview_id: str, x_admin_key: str | None = 
     return {"share_token": token}
 
 
+@app.post("/api/admin/sessions/{session_id}/share")
+async def create_session_report_share_link(session_id: str):
+    """Create or retrieve a durable, read-only link for an instant report."""
+    if USE_SUPABASE:
+        row = sb_one("interview_sessions", id=session_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Interview session not found")
+        if not row.get("report_json"):
+            raise HTTPException(status_code=409, detail="A share link is available after the interview report is complete")
+        token = row.get("report_share_token") or secrets.token_urlsafe(24)
+        if not row.get("report_share_token"):
+            sb_request("PATCH", "interview_sessions", params={"id": f"eq.{session_id}"}, payload={"report_share_token": token})
+        return {"share_token": token}
+
+    with db_connection() as db:
+        row = db.execute("SELECT report_json, report_share_token FROM interview_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Interview session not found")
+        if not row["report_json"]:
+            raise HTTPException(status_code=409, detail="A share link is available after the interview report is complete")
+        token = row["report_share_token"] or secrets.token_urlsafe(24)
+        if not row["report_share_token"]:
+            db.execute("UPDATE interview_sessions SET report_share_token = ? WHERE id = ?", (token, session_id))
+    return {"share_token": token}
+
+
 @app.get("/api/shared-reports/{share_token}")
 async def get_shared_report(share_token: str):
     if USE_SUPABASE:
         row = sb_one("scheduled_interviews", report_share_token=share_token)
-        if not row or not row.get("report_json"):
+        if row and row.get("report_json"):
+            return {"candidate_name": row["candidate_name"], "candidate_email": row["candidate_email"], "scheduled_at": row["scheduled_at"], "setup": row["setup_json"], "report": row["report_json"]}
+        session = sb_one("interview_sessions", report_share_token=share_token)
+        if not session or not session.get("report_json"):
             raise HTTPException(status_code=404, detail="Shared report not found")
-        return {"candidate_name": row["candidate_name"], "candidate_email": row["candidate_email"], "scheduled_at": row["scheduled_at"], "setup": row["setup_json"], "report": row["report_json"]}
+        setup = session["setup_json"] if isinstance(session["setup_json"], dict) else json.loads(session["setup_json"])
+        report = session["report_json"] if isinstance(session["report_json"], dict) else json.loads(session["report_json"])
+        return {"candidate_name": session.get("candidate_name") or "Candidate", "setup": setup, "report": report}
     with db_connection() as db:
         row = db.execute(
             "SELECT candidate_name, candidate_email, scheduled_at, setup_json, report_json FROM scheduled_interviews WHERE report_share_token = ?",
             (share_token,),
         ).fetchone()
-    if not row or not row["report_json"]:
+        if row and row["report_json"]:
+            return {
+                "candidate_name": row["candidate_name"], "candidate_email": row["candidate_email"],
+                "scheduled_at": row["scheduled_at"], "setup": json.loads(row["setup_json"]),
+                "report": json.loads(row["report_json"]),
+            }
+        session = db.execute(
+            "SELECT candidate_name, setup_json, report_json FROM interview_sessions WHERE report_share_token = ?",
+            (share_token,),
+        ).fetchone()
+    if not session or not session["report_json"]:
         raise HTTPException(status_code=404, detail="Shared report not found")
     return {
-        "candidate_name": row["candidate_name"], "candidate_email": row["candidate_email"],
-        "scheduled_at": row["scheduled_at"], "setup": json.loads(row["setup_json"]),
-        "report": json.loads(row["report_json"]),
+        "candidate_name": session["candidate_name"] or "Candidate",
+        "setup": json.loads(session["setup_json"]),
+        "report": json.loads(session["report_json"]),
     }

@@ -5,9 +5,11 @@ livekit-agents
 livekit-plugins-groq
 livekit-plugins-gnani
 livekit-plugins-elevenlabs
+livekit-plugins-cartesia==1.8.6
 livekit-plugins-silero
 python-dotenv
 pydantic
 pytest
 anyio
 httpx
+aiohttp

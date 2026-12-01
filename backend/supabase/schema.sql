@@ -6,7 +6,7 @@ create table if not exists public.scheduled_interviews (
   invite_token text unique not null,
   candidate_name text not null,
   candidate_email text not null,
-  password_hash text not null,
+  password_hash text,
   scheduled_at timestamptz not null,
   setup_json jsonb not null,
   status text not null default 'scheduled',
@@ -25,9 +25,13 @@ create table if not exists public.interview_sessions (
   setup_json jsonb not null,
   status text not null default 'created',
   report_json jsonb,
+  report_share_token text,
   created_at timestamptz not null default now(),
   completed_at timestamptz
 );
+
+alter table public.interview_sessions
+  add column if not exists report_share_token text;
 
 create table if not exists public.admin_sessions (
   token text primary key,
@@ -38,6 +42,7 @@ create table if not exists public.admin_sessions (
 create index if not exists scheduled_interviews_invite_token_idx on public.scheduled_interviews(invite_token);
 create index if not exists scheduled_interviews_share_token_idx on public.scheduled_interviews(report_share_token);
 create index if not exists interview_sessions_interview_id_idx on public.interview_sessions(interview_id);
+create unique index if not exists interview_sessions_report_share_token_idx on public.interview_sessions(report_share_token);
 create index if not exists admin_sessions_expiry_idx on public.admin_sessions(expires_at);
 
 -- All client access goes through the FastAPI API. Enable RLS so public
