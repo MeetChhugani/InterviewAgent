@@ -138,9 +138,6 @@ export default function AdminDashboard() {
         <div className="brand"><span className="brand-mark">✦</span>InterviewOS</div>
       </header>
       <main className="max-w-7xl mx-auto p-5 md:p-8">
-        <div role="alert" className="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-950">
-          Public demo — use fictional candidate details only. Interview history and reports are visible to anyone who can access this demo.
-        </div>
         <section className="surface p-6 mb-6 flex justify-between gap-4 items-center">
           <div>
             <div className="eyebrow">Recruiter workspace</div>
