@@ -64,6 +64,9 @@ export default function InterviewSetup() {
           <p>Create a role-specific voice screening for any industry. Interview questions adapt to the job, its core skills, and the focus areas you choose.</p>
         </section>
         <div className="setup-layout">
+          <div role="alert" className="col-span-full rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-950">
+            Public demo — use fictional candidate details only. Interview history and reports are visible to anyone who can access this demo.
+          </div>
           <form className="surface config-card" onSubmit={start}>
             <h2 className="card-title">Screening configuration</h2>
             <p className="card-subtitle">Set the industry and role. We’ll tailor the interview to that work.</p>

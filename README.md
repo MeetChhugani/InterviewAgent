@@ -92,6 +92,13 @@ GROQ_API_KEY=your_groq_api_key
 # Required for clear Hindi/Hinglish speech and recognition.
 GNANI_API_KEY=your_gnani_api_key
 
+# Use your cloned Cartesia voice for interviewer speech.
+INTERVIEW_TTS_PROVIDER=cartesia
+CARTESIA_API_KEY=your_cartesia_api_key
+CARTESIA_VOICE_ID=your_cloned_voice_id
+CARTESIA_TTS_MODEL=sonic-3
+CARTESIA_TTS_LANGUAGE=en
+
 # Supported male Gnani Timbre voice.
 GNANI_TTS_VOICE=Vikrant
 GNANI_TTS_LANGUAGE=en-IN
@@ -115,7 +122,7 @@ For Hindi audio, choose a supported Gnani voice and restart the agent after chan
 
 To use a cloned voice, generate its `speaker_embedding` from the clean voice sample with Gnani's [Voice Clone Embeddings API](https://docs.gnani.ai/api/VC/voice-clone-embeddings), then pass that JSON object as `GNANI_TTS_SPEAKER_EMBEDDING` to the LiveKit agent service. Gnani's [cloned TTS endpoint](https://docs.gnani.ai/api/VC/vc-inference) requires this embedding; the display name in the Voice Cloning dashboard alone is not enough. When the setting is present, the agent sends questions through Gnani's `vachana-vc-v1` synthesis endpoint using the clone. Keep the embedding private, like an API credential.
 
-To use a voice cloned in your Cartesia account, install the backend requirements and set `INTERVIEW_TTS_PROVIDER=cartesia`, `CARTESIA_API_KEY`, and `CARTESIA_VOICE_ID` in the API worker's `.env`. The voice ID is available in Cartesia's voice details. The app uses Cartesia's `sonic-3` model by default; set `CARTESIA_TTS_MODEL` or `CARTESIA_TTS_LANGUAGE` to override it. Keep the API key private.
+The LiveKit agent uses the configured Cartesia clone for spoken interview questions when `INTERVIEW_TTS_PROVIDER=cartesia`, `CARTESIA_API_KEY`, and `CARTESIA_VOICE_ID` are set in the agent worker environment. This project is configured locally for the Cartesia voice ID supplied by the project owner. Cartesia provides speech output; Groq STT remains selected unless Gnani STT is configured. The worker uses Cartesia's `sonic-3` model and English output by default. If Cartesia is unavailable or its credentials are missing, the worker logs the reason and falls back to LiveKit Inference. Keep the API key private.
 
 ## 3. Run the application
 
@@ -144,10 +151,10 @@ python -m app.interview.agent start
 Confirm this log appears before beginning an interview:
 
 ```text
-[VOICE] Using Gnani Indian-language STT/TTS (model=timbre-v2.5, voice=Vikrant, language=auto)
+[VOICE] Using Cartesia TTS (model=sonic-3, cloned voice configured)
 ```
 
-If it says the default TTS/STT is being used, check that `GNANI_API_KEY` is present in the root `.env` file and restart the agent.
+If it logs that Cartesia is not configured or falls back to LiveKit Inference, check that `CARTESIA_API_KEY` and `CARTESIA_VOICE_ID` are present in the root `.env` file and restart the agent worker. Start a new interview after restarting; provider configuration is selected when the worker starts.
 
 ### Terminal 3 — React frontend
 
@@ -269,10 +276,10 @@ Remove-Item -Recurse -Force .\venv
 .\venv\Scripts\python.exe -m pip install -r .\backend\requirements.txt
 ```
 
-### Hindi voice is unclear or no voice plays
+### Interviewer voice is unclear or no voice plays
 
-- Ensure the agent terminal shows the Gnani startup log above.
-- Verify `GNANI_TTS_VOICE=Vikrant`; unsupported voice names cause TTS request failures.
+- Ensure the agent terminal shows `[VOICE] Using Cartesia TTS (model=sonic-3, cloned voice configured)`.
+- Verify `INTERVIEW_TTS_PROVIDER=cartesia`, `CARTESIA_API_KEY`, and `CARTESIA_VOICE_ID` are set in the LiveKit worker environment. Never print or commit the API key.
 - Stop the agent with `Ctrl + C`, then start it again after changing `.env`.
 - Start a **new** screening session after restarting the agent.
 

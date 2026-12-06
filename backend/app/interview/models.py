@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Optional
 
 
 class InterviewSetup(BaseModel):
@@ -24,7 +24,8 @@ class AnswerEvaluation(BaseModel):
 class QuestionResult(BaseModel):
     question: str
     answer: str
-    score: int
+    score: Optional[int] = None
+    evaluation_status: str = "completed"
     correctness: str
     feedback: str
     strengths: List[str]
@@ -32,9 +33,9 @@ class QuestionResult(BaseModel):
 
 
 class InterviewReport(BaseModel):
-    overall_score: int
-    technical_score: int
-    communication_score: int
+    overall_score: Optional[int] = None
+    technical_score: Optional[int] = None
+    communication_score: Optional[int] = None
     strengths: List[str]
     weaknesses: List[str]
     final_feedback: str

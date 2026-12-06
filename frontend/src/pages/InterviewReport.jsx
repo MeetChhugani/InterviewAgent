@@ -6,7 +6,7 @@ function ScoreCard({ title, score }) {
   return (
     <div className="bg-[#111113] border border-[#27272A] rounded-[16px] p-6 text-center shadow-xl hover:border-[#6366F1]/30 transition-colors">
       <h3 className="text-[#A1A1AA] text-[11px] uppercase tracking-widest font-bold mb-3">{title}</h3>
-      <div className="text-3xl font-bold text-[#FAFAFA]">{score}</div>
+      <div className="text-3xl font-bold text-[#FAFAFA]">{score ?? 'Unavailable'}</div>
     </div>
   );
 }
@@ -127,7 +127,7 @@ export default function InterviewReport() {
           <h1 className="text-4xl md:text-5xl font-bold tracking-tight mb-6">Candidate Screening Report</h1>
           <div className="flex flex-col items-center justify-center">
             <div className="text-[80px] leading-none font-bold text-[#FAFAFA] tracking-tighter">
-              {report.overall_score}
+              {report.overall_score ?? 'Unavailable'}
               <span className="text-3xl text-[#A1A1AA] font-normal tracking-normal ml-1">/ 100</span>
             </div>
           </div>
@@ -201,6 +201,7 @@ export default function InterviewReport() {
           <div className="space-y-4">
             {report.question_results?.map((q, idx) => {
               const isExpanded = expandedQ === idx;
+              const evaluationFailed = q.evaluation_status === 'evaluation_failed' || q.evaluation?.status === 'evaluation_failed';
               return (
                 <div
                   key={idx}
@@ -217,7 +218,7 @@ export default function InterviewReport() {
                       </h4>
                     </div>
                     <div className="report-question-card__score text-right">
-                      <div className="report-question-card__score-value text-xl font-bold text-[#FAFAFA]">{q.score}</div>
+                      <div className="report-question-card__score-value text-xl font-bold text-[#FAFAFA]">{evaluationFailed ? 'Evaluation failed' : q.score}</div>
                       <div className="report-question-card__correctness text-[10px] text-[#A1A1AA] uppercase tracking-widest mt-1">{q.correctness}</div>
                     </div>
                   </div>

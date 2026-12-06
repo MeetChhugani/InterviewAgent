@@ -3,6 +3,11 @@
 .env.*
 !.env.example
 
+# Local interview and candidate records must not be committed or deployed.
+*.db
+*.sqlite
+*.sqlite3
+
 # Python virtual environments and cache
 venv/
 venv-broken-backup-*/

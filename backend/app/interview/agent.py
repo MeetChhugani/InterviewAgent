@@ -83,17 +83,21 @@ def derive_report_scores(interview_results: list[dict]) -> dict:
     evaluated_results = [
         result
         for result in interview_results
-        if result.get(
-            "is_substantive_answer",
-            is_substantive_answer(result.get("answer", "")),
+        if (
+            (result.get("evaluation") or {}).get("status") != "evaluation_failed"
+            and result.get("evaluation_status") != "evaluation_failed"
+            and result.get(
+                "is_substantive_answer",
+                is_substantive_answer(result.get("answer", "")),
+            )
         )
     ]
     if not evaluated_results:
         return {
-            "overall_score": 0,
-            "technical_score": 0,
-            "communication_score": 0,
-            "lowest_answer_score": 0,
+            "overall_score": None,
+            "technical_score": None,
+            "communication_score": None,
+            "lowest_answer_score": None,
         }
 
     answer_scores = [safe_score(result.get("score")) for result in evaluated_results]
@@ -930,8 +934,15 @@ async def entrypoint(ctx: JobContext):
     # ── Answer Evaluation ──────────────────────────────────────────────────────
     async def evaluate_answer(question: str, answer: str) -> dict:
         logger.info("[EVAL DEBUG] question = %s", question)
-        logger.info("[EVAL DEBUG] candidate_answer = %s", answer)
+        logger.info("[EVAL DEBUG] candidate_answer_length = %d", len(answer))
         logger.info("[EVAL DEBUG] answer_length = %d", len(answer))
+        max_answer_chars = 8000
+        if len(answer) > max_answer_chars:
+            logger.warning(
+                "[EVAL] Candidate answer truncated for prompt: original_chars=%d max_chars=%d",
+                len(answer), max_answer_chars,
+            )
+            answer = answer[:max_answer_chars]
         prompt = f"""Evaluate the candidate's answer to the following interview question using competencies that matter for this role and domain. Do not assume the work is technical unless the role requires it.
 Domain: {domain}
 Role: {role}
@@ -951,21 +962,40 @@ Provide a JSON response with the following fields:
 - strengths (list of strings)
 - weaknesses (list of strings)
         """
-        try:
-            return await request_json(prompt, "ANSWER_EVALUATION")
-        except Exception:
-            logger.exception("[LLM] Failed to generate or parse answer evaluation JSON")
-            return {
-                "score": 0,
-                "correctness": "Evaluation unavailable",
-                "relevance": 0,
-                "completeness": 0,
-                "technical_depth": 0,
-                "communication_score": 0,
-                "feedback": "Unable to evaluate answer due to parsing error.",
-                "strengths": [],
-                "weaknesses": [],
-            }
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await request_json(prompt, "ANSWER_EVALUATION")
+            except Exception as error:
+                is_retryable = isinstance(error, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException))
+                status_code = getattr(getattr(error, "response", None), "status_code", None)
+                if status_code is None:
+                    status_code = getattr(error, "status_code", None)
+                is_retryable = is_retryable or status_code == 429
+                if not is_retryable or attempt >= max_attempts:
+                    logger.exception(
+                        "[LLM] Answer evaluation failed after attempt %d/%d",
+                        attempt, max_attempts,
+                    )
+                    return {
+                        "status": "evaluation_failed",
+                        "error": "Evaluation unavailable after retries",
+                        "score": None,
+                        "correctness": "Evaluation failed",
+                        "relevance": None,
+                        "completeness": None,
+                        "technical_depth": None,
+                        "communication_score": None,
+                        "feedback": "This answer could not be evaluated. Scores exclude it.",
+                        "strengths": [],
+                        "weaknesses": [],
+                    }
+                delay = 2 ** (attempt - 1)
+                logger.warning(
+                    "[LLM] Retrying answer evaluation after retryable failure (%s), attempt %d/%d in %ss",
+                    type(error).__name__, attempt + 1, max_attempts, delay,
+                )
+                await asyncio.sleep(delay)
 
     # ── Candidate answer handler ───────────────────────────────────────────────
     async def process_answer_task():
@@ -1013,7 +1043,6 @@ Provide a JSON response with the following fields:
             interview_phase = "EVALUATING_ANSWER"
             substantive_answer = is_substantive_answer(text)
             logger.info("[EVAL DEBUG] transcript_buffer = %s", candidate_transcript_buffer)
-            logger.info("[EVAL DEBUG] resolved_candidate_answer = %s", text)
             logger.info("[EVAL DEBUG] resolved_answer_length = %d", len(text))
             eval_data = (
                 await evaluate_answer(current_question_text, text)
@@ -1029,8 +1058,9 @@ Provide a JSON response with the following fields:
                 "answer":                text,
                 "is_substantive_answer": substantive_answer,
                 "evaluation":            eval_data,
-                "score":                 eval_data.get("score", 0),
-                "communication_score":   eval_data.get("communication_score", 0),
+                "evaluation_status":     eval_data.get("status", "completed"),
+                "score":                 eval_data.get("score"),
+                "communication_score":   eval_data.get("communication_score"),
                 "correctness":           eval_data.get("correctness", ""),
                 "feedback":              eval_data.get("feedback", ""),
                 "strengths":             eval_data.get("strengths", []),
@@ -1087,8 +1117,10 @@ Provide a JSON response with the following fields:
         )
 
         derived_scores = derive_report_scores(interview_results)
-        has_substantive_answer = any(
-            result.get("is_substantive_answer", is_substantive_answer(result.get("answer", "")))
+        has_successfully_evaluated_answer = any(
+            result.get("evaluation_status") != "evaluation_failed"
+            and (result.get("evaluation") or {}).get("status") != "evaluation_failed"
+            and result.get("is_substantive_answer", is_substantive_answer(result.get("answer", "")))
             for result in interview_results
         )
 
@@ -1154,18 +1186,18 @@ deterministically from the recorded answer evaluations.
 
         # A report model must not manufacture positives from an interview with
         # no answer. This policy takes precedence over model-generated prose.
-        if not has_substantive_answer:
+        if not has_successfully_evaluated_answer:
             report.update({
-                "overall_score":       0,
-                "technical_score":     0,
-                "communication_score": 0,
+                "overall_score":       None,
+                "technical_score":     None,
+                "communication_score": None,
                 "strengths":           [],
                 "weaknesses": [
                     "Provide a substantive answer to each question.",
                     "Explain your reasoning with relevant role-specific knowledge and examples.",
                 ],
-                "final_feedback":  "No substantive answers were recorded, so role-specific competencies and communication could not be assessed.",
-                "recommendation":  "NO HIRE",
+                "final_feedback":  "No answers were successfully evaluated, so role-specific competencies and communication could not be assessed.",
+                "recommendation":  "Assessment unavailable",
             })
 
         try:

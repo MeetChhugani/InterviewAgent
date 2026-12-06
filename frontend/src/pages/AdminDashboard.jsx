@@ -18,7 +18,7 @@ function ReportView({ report }) {
   return (
     <div className="mt-5 rounded-2xl border border-indigo-100 bg-indigo-50/50 p-5 text-sm text-[#334155]">
       <div className="flex gap-4 items-center">
-        <b className="text-3xl text-indigo-700">{report.overall_score ?? 0}/100</b>
+        <b className="text-3xl text-indigo-700">{report.overall_score == null ? 'Unavailable' : `${report.overall_score}/100`}</b>
         <div>
           <b>{report.recommendation || 'Assessment complete'}</b>
           <p className="text-slate-600">{report.final_feedback}</p>
@@ -37,7 +37,7 @@ function ReportView({ report }) {
       {questions.map((question, index) => (
         <details key={index} className="mt-3 rounded-lg bg-white p-3">
           <summary className="cursor-pointer font-bold">
-            Question {question.question_number || index + 1}: {question.score ?? question.evaluation?.score ?? 0}/100
+            Question {question.question_number || index + 1}: {question.evaluation_status === 'evaluation_failed' || question.evaluation?.status === 'evaluation_failed' ? 'Evaluation failed' : `${question.score ?? question.evaluation?.score ?? 0}/100`}
           </summary>
           <p className="mt-3"><b>Asked:</b> {question.question}</p>
           <p className="mt-2"><b>Answer:</b> {question.candidate_answer || question.answer}</p>
@@ -138,6 +138,9 @@ export default function AdminDashboard() {
         <div className="brand"><span className="brand-mark">✦</span>InterviewOS</div>
       </header>
       <main className="max-w-7xl mx-auto p-5 md:p-8">
+        <div role="alert" className="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-950">
+          Public demo — use fictional candidate details only. Interview history and reports are visible to anyone who can access this demo.
+        </div>
         <section className="surface p-6 mb-6 flex justify-between gap-4 items-center">
           <div>
             <div className="eyebrow">Recruiter workspace</div>
